@@ -14,6 +14,8 @@ import subprocess
 import numpy
 import random
 import string
+from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
+import threading
 
 
 class Philter:
@@ -261,6 +263,94 @@ class Philter:
             raise Exception("Invalid filteype",filepath)
         return map_set
 
+    def parallelize(self, pid, root, allowed_filetypes, file_index, len_files, f):
+        filename = os.path.join(root, f)
+        thread_id = threading.current_thread().name
+        thread_id = thread_id.split("-")[-1]
+
+        if filename.split(".")[-1] not in allowed_filetypes:
+            if self.verbose:
+                print("Skipping: ", filename)
+            return          
+        #self.patterns[i]["coordinate_map"].add_file(filename)
+
+        encoding = self.detect_encoding(filename)
+        # if __debug__: print(f"[{pid}-{thread_id}][{file_index}/{len_files}]reading text from {filename}")
+        txt = open(filename,"rb").read().decode('utf-8')
+
+        # Get full self.include/exclude map before transform
+        self.data_all_files[filename] = {"text":txt, "phi":[],"non-phi":[]}
+
+        #create an intersection map of all coordinates we'll be removing
+        self.exclude_map.add_file(filename)
+
+        #create an interestion map of all coordinates we'll be keeping
+        self.include_map.add_file(filename)
+
+        # add file to phi_type_dict
+        for phi_type in self.phi_type_list:
+            self.phi_type_dict[phi_type][0].add_file(filename)
+
+        # initialize phi type
+        phi_type = "OTHER"
+
+        #### Create inital self.exclude/include for file
+
+        for i,pat in enumerate(self.patterns):
+            if pat["type"] == "regex":
+                self.map_regex(filename=filename, text=txt, pattern_index=i)
+            elif pat["type"] == "set":
+                self.map_set(filename=filename, text=txt, pattern_index=i)
+            elif pat["type"] == "regex_context":
+                self.map_regex_context(filename=filename, text=txt, pattern_index=i)
+            elif pat["type"] == "stanford_ner":
+                self.map_ner(filename=filename, text=txt, pattern_index=i)
+            elif pat["type"] == "pos_matcher":
+                self.map_pos(filename=filename, text=txt, pattern_index=i)
+            elif pat["type"] == "match_all":
+                self.match_all(filename=filename, text=txt, pattern_index=i)
+            else:
+                raise Exception("Error, pattern type not supported: ", pat["type"])
+            self.get_exclude_include_maps(filename, pat, txt)
+
+
+        #create intersection maps for all phi types and add them to a dictionary containing all maps
+
+        # get full exclude map (only updated either on-command by map_regex_context or at the very end of map_coordinates)
+        self.full_exclude_map[filename] = self.include_map.get_complement(filename, txt)
+        
+        for phi_type in self.phi_type_list:
+            for start,stop in self.phi_type_dict[phi_type][0].filecoords(filename):
+                self.data_all_files[filename]["phi"].append({"start":start, "stop":stop, "word":txt[start:stop],"phi_type":phi_type, "filepath":""})
+
+    def chunkify_multiple(self, n_chunks, *iterables):
+        """
+        Split each iterable into n_chunks, returning a list of tuples.
+        Each tuple has one chunk from each iterable, aligned by index.
+        """
+        # all inputs must be the same length
+        # print(iterables)
+
+        length = len(iterables[0])
+        for it in iterables:
+            if len(it) != length:
+                raise ValueError("All inputs must have the same length")
+
+        k, m = divmod(length, n_chunks)
+        chunks = []
+        for i in range(n_chunks):
+            start = i * k + min(i, m)
+            end   = (i + 1) * k + min(i + 1, m)
+            # slice each iterable from start:end
+            chunk = tuple(it[start:end] for it in iterables)
+            chunks.append(chunk)
+        return chunks
+    
+    def process_worker(self, root_list, allow_filetypes_list, file_index, len_files_list, files):
+        pid = [os.getpid()] * len(root_list)
+        with ThreadPoolExecutor(max_workers=os.cpu_count()) as thread_pool:
+            results = thread_pool.map(self.parallelize, pid, root_list, allow_filetypes_list, file_index, len_files_list, files)
+
     def map_coordinates(self, allowed_filetypes=set(["txt", "ano"])):
         """ Runs the set, or regex on the input data 
             generating a coordinate map of hits given 
@@ -275,65 +365,32 @@ class Philter:
             self.patterns[i]["coordinate_map"] = CoordinateMap()
 
         for root, dirs, files in os.walk(in_path):
-            for f in files:
+            len_files = len(files)
+            root_list = [root] * len_files
+            allow_filetypes_list = [allowed_filetypes] * len_files
+            file_index = list(range(len_files))
+            len_files_list = [len_files] * len_files
 
-                filename = os.path.join(root, f)
+            cpu_count = os.cpu_count()-1
+            chunks = self.chunkify_multiple(cpu_count, root_list, allow_filetypes_list, file_index, len_files_list, files)
+            print(len(chunks))
+            print("done chunking")
+            with ProcessPoolExecutor(max_workers=cpu_count) as exe:
 
-                if filename.split(".")[-1] not in allowed_filetypes:
-                    if self.verbose:
-                        print("Skipping: ", filename)
-                    continue                
-                #self.patterns[i]["coordinate_map"].add_file(filename)
+                for chunk in chunks:
+                    futures = exe.submit(self.process_worker, *chunk)
 
-                encoding = self.detect_encoding(filename)
-                if __debug__: print("reading text from " + filename)
-                txt = open(filename,"rb").read().decode('utf-8')
-
-                # Get full self.include/exclude map before transform
-                self.data_all_files[filename] = {"text":txt, "phi":[],"non-phi":[]}
-
-                #create an intersection map of all coordinates we'll be removing
-                self.exclude_map.add_file(filename)
-
-                #create an interestion map of all coordinates we'll be keeping
-                self.include_map.add_file(filename)
-
-                # add file to phi_type_dict
-                for phi_type in self.phi_type_list:
-                    self.phi_type_dict[phi_type][0].add_file(filename)
-
-                # initialize phi type
-                phi_type = "OTHER"
-
-                #### Create inital self.exclude/include for file
-
-                for i,pat in enumerate(self.patterns):
-                    if pat["type"] == "regex":
-                        self.map_regex(filename=filename, text=txt, pattern_index=i)
-                    elif pat["type"] == "set":
-                        self.map_set(filename=filename, text=txt, pattern_index=i)
-                    elif pat["type"] == "regex_context":
-                        self.map_regex_context(filename=filename, text=txt, pattern_index=i)
-                    elif pat["type"] == "stanford_ner":
-                        self.map_ner(filename=filename, text=txt, pattern_index=i)
-                    elif pat["type"] == "pos_matcher":
-                        self.map_pos(filename=filename, text=txt, pattern_index=i)
-                    elif pat["type"] == "match_all":
-                        self.match_all(filename=filename, text=txt, pattern_index=i)
-                    else:
-                        raise Exception("Error, pattern type not supported: ", pat["type"])
-                    self.get_exclude_include_maps(filename, pat, txt)
+                for future in as_completed(futures):
+                    try:
+                        result = future.result()
+                        # do something with result
+                    except Exception as e:
+                        # handle errors from process_worker
+                        print("Chunk failed:", e)
+                # results = list(exe.map(lambda args: self.process_worker(*args, chunks)))
 
 
-                #create intersection maps for all phi types and add them to a dictionary containing all maps
-
-                # get full exclude map (only updated either on-command by map_regex_context or at the very end of map_coordinates)
-                self.full_exclude_map[filename] = self.include_map.get_complement(filename, txt)
                 
-                for phi_type in self.phi_type_list:
-                    for start,stop in self.phi_type_dict[phi_type][0].filecoords(filename):
-                        self.data_all_files[filename]["phi"].append({"start":start, "stop":stop, "word":txt[start:stop],"phi_type":phi_type, "filepath":""})
-
 
         #clear out any data to save ram
         for i,pat in enumerate(self .patterns):
@@ -346,7 +403,6 @@ class Philter:
         """ Creates a coordinate map from the pattern on this data
             generating a coordinate map of hits given (dry run doesn't transform)
         """
-
         if not os.path.exists(filename):
             raise Exception("Filepath does not exist", filename)
 
@@ -364,7 +420,6 @@ class Philter:
             for m in matches:
                 # print(m.group())
                 # print(self.patterns[pattern_index]['title'])
-
 
                 coord_map.add_extend(filename, m.start(), m.start()+len(m.group()))
         
@@ -781,6 +836,7 @@ class Philter:
             # data = {}
         
             filename = os.path.join( root , f )
+            print(filename)
 
             if filename.split(".")[-1] not in allowed_filetypes:
                 if self.verbose:
